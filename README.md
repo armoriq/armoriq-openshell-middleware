@@ -1,10 +1,10 @@
 # ArmorIQ middleware for NVIDIA OpenShell
 
 Tool-level enforcement for agents running in
-[OpenShell](https://github.com/NVIDIA/openshell) sandboxes, as a supervisor middleware.
-On a gateway that dispatches responses to middleware, it also holds each sandbox to the
-plan its model issued, which is what intent enforcement needs. Stock OpenShell does not
-dispatch responses yet; see [Holding a sandbox to its model's plan](#holding-a-sandbox-to-its-models-plan).
+[OpenShell](https://github.com/NVIDIA/OpenShell) sandboxes, as a supervisor middleware.
+On OpenShell v0.1.0 and later, which pass HTTP responses to middleware, it also holds
+each sandbox to the plan its model issued, which is what intent enforcement needs. See
+[Holding a sandbox to its model's plan](#holding-a-sandbox-to-its-models-plan).
 
 Nothing in OpenShell is modified. No fork, nothing installed inside the sandbox,
 and nothing added to the agent. This registers through OpenShell's own middleware
@@ -15,6 +15,10 @@ its framework, language and runtime are irrelevant. Enforcement happens at the
 connection OpenShell already owns, and the tool name is read off the wire, so any
 tool your MCP servers expose works whatever it is called. The examples below use
 placeholder tool names; substitute your own.
+
+**To see it working first**, [examples/intent-demo](examples/intent-demo) runs the whole
+thing on one Linux host with a stand-in model and a scripted agent: the same call refused
+when the model did not ask for it, and allowed when it did.
 
 ## What it does
 
@@ -41,11 +45,12 @@ the one being asked.
 ## Holding a sandbox to its model's plan
 
 Both checks above are about what the sandbox may do. Neither sees what the agent set
-out to do for the task in hand, because that first appears in the model's reply, and
-stock OpenShell calls no middleware on responses.
+out to do for the task in hand, because that first appears in the model's reply, which
+arrives on a response.
 
 With `-capture-plan`, the service also registers on the response path. It reads each
-model reply on its way back to the sandbox and records the tool calls it asks for.
+reply from the sandbox's model on its way back to the sandbox and records the tool calls
+it asks for.
 Every later request is checked against that plan as well, after the declared scope and
 before policy:
 
@@ -60,10 +65,15 @@ consulting policy. A reply that asks for no tools is recorded as an empty plan, 
 call made after the model has finished is refused too. The reply is read before the
 sandbox receives it, so the plan is in place before the agent can act on it.
 
-**This needs a gateway that dispatches `HTTP_RESPONSE/PRE_RETURN`.** Stock OpenShell
-rejects that binding at registration and then refuses to start, so leave
-`-capture-plan` off unless the gateway runs the patch in
-[patches/openshell](patches/openshell).
+**This needs OpenShell v0.1.0 or later**, the first release that dispatches
+`HTTP_RESPONSE/PRE_RETURN`. Earlier gateways reject that binding at registration and then
+refuse to start, so leave `-capture-plan` off on them.
+
+List the model's hosts in `model_hosts`. A request to one of them is the agent asking
+what to do, not a tool call, so it passes to OpenShell's network policy instead of being
+refused as naming no tool. Plans are read only from replies those hosts send: a tool
+server that returns a completion-shaped body cannot choose the plan. Include the model
+host in the middleware's `endpoints.include` too, or its replies never reach the service.
 
 Set `require_captured_plan: true` in a sandbox's middleware config to refuse tool calls
 made before any model reply has been seen. Without it, a sandbox is held to its plan
@@ -114,6 +124,9 @@ ARMORIQ_API_KEY=<key> ./openshell-middleware \
   -timeout 2500ms
 ```
 
+Add `-capture-plan` to hold each sandbox to its model's plan, on OpenShell v0.1.0 or
+later.
+
 Start it **before** the gateway. OpenShell refuses to start when a registered
 middleware is unavailable.
 
@@ -126,7 +139,7 @@ In your gateway config, normally `~/.config/openshell/gateway.toml`:
 
 ```toml
 [openshell]
-version = 1
+version = 2
 
 [[openshell.supervisor.middleware]]
 name = "armoriq-intent"
@@ -135,6 +148,8 @@ allow_insecure_transport = true   # same host only; use TLS otherwise
 max_payload_bytes = 262144
 timeout = "3s"
 ```
+
+OpenShell v0.1.0 and later require `version = 2` and reject `version = 1`.
 
 **`grpc_endpoint` must be reachable from the gateway and from every sandbox
 supervisor.** Supervisors run inside the container, so `127.0.0.1` there is the
@@ -164,7 +179,8 @@ network_middlewares:
     config:
       agent_id: "<the agent this sandbox runs>"
       declared_tools: ["your_read_tool", "your_write_tool"]
-      # require_captured_plan: true   # only with -capture-plan, see above
+      # model_hosts: ["api.openai.com"]  # with -capture-plan, see above
+      # require_captured_plan: true      # only with -capture-plan
     endpoints:
       include: ["mcp.example.internal"]
 ```
@@ -184,10 +200,12 @@ service.
 | `-iap-url` | empty | control plane base url. Empty runs a skeleton verifier that decides nothing |
 | `-unnamed` | `deny` | what to do with traffic that names no tool |
 | `-agent-id` | empty | fallback agent for sandboxes whose policy declares none |
+| `-user-email` | empty | requester passed to the control plane, optional |
+| `-audience` | empty | expected JWT audience; empty skips the consistency check |
 | `-timeout` | `450ms` | binding timeout to declare, between 10ms and 30s |
 | `-max-body` | `262144` | largest body accepted buffered |
 | `-audit` | `true` | record decisions the control plane does not see |
-| `-capture-plan` | `false` | read model replies and hold each sandbox to the plan they issue. Needs a gateway that dispatches responses |
+| `-capture-plan` | `false` | read model replies and hold each sandbox to the plan they issue. Needs OpenShell v0.1.0 or later |
 | `-name` | `armoriq-intent` | manifest name, diagnostic only |
 | `-deny` | `false` | deny everything, to prove the path end to end |
 | `-dump-request` | `false` | log the whole evaluation proto |
@@ -232,12 +250,13 @@ decision path and a full buffer drops rows rather than delaying a decision.
 
 ## Limits worth knowing before you rely on it
 
-- **It sees requests, not processes.** The evaluation carries no process identity,
-  so nothing can be conditioned on which process inside the sandbox made the call.
+- **It sees requests, not processes.** OpenShell leaves the request's originating
+  process unset today, so nothing can be conditioned on which process inside the
+  sandbox made the call, and a captured plan is held per sandbox.
 - **The declared tool set is written by whoever creates the sandbox**, not declared
   by the agent. It is a scope boundary for the sandbox rather than a per task
   declaration.
-- **Responses only with `-capture-plan` on a patched gateway.** Without both, nothing
+- **Responses only with `-capture-plan` on v0.1.0 or later.** Without both, nothing
   returning to the sandbox is inspected. With them, model replies are read, never
   changed or blocked.
 - **The plan is what the model asked for, not what the user asked for.** It catches an
@@ -260,8 +279,7 @@ decision path and a full buffer drops rows rather than delaying a decision.
 cmd/openshell-middleware   the binary
 pkg/openshell              the gRPC services and the decision logic
 pkg/iapclient              the ArmorIQ control plane client
-proto/openshell            OpenShell's middleware contract, vendored
-patches/openshell          the gateway patch that dispatches responses
+proto/openshell            OpenShell's middleware contract, vendored from the release in UPSTREAM_VERSION
 ```
 
 The `Verifier` interface in `pkg/openshell` is the extension point if you want to
@@ -269,9 +287,14 @@ decide requests some other way while keeping the OpenShell plumbing.
 
 ## Verified against
 
-OpenShell gateway config version 1, with the middleware registered over plaintext
-loopback on the same host, sandboxes created through `sandbox create --policy`, and
-MCP `tools/call` traffic over HTTP.
+OpenShell v0.1.2 as released, gateway and published supervisor image, Docker driver,
+with the middleware registered over plaintext on the same host. The run in
+[examples/intent-demo](examples/intent-demo) passes end to end: the model call passes,
+its plan is captured from the reply, the call it asked for is decided by policy, and the
+one it did not ask for is refused with `intent_drift_from_plan` without reaching policy.
+
+Request-side enforcement was earlier verified on OpenShell 0.0.116 with gateway config
+version 1.
 
 ## License
 
